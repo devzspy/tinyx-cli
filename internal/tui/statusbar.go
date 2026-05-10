@@ -30,7 +30,7 @@ func (m *StatusBarModel) Clear() {
 func (m StatusBarModel) View() string {
 	helpKeys := lipgloss.NewStyle().
 		Foreground(dimColor).
-		Render("tab:switch pane · j/k:navigate · r:refresh · C:copy link · N:new link · q:quit")
+		Render("tab:switch · j/k:nav · r:refresh · C:copy · N:new · U:upload · d:download · q:quit")
 
 	var status string
 	if m.message != "" {

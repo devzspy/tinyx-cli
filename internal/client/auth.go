@@ -2,87 +2,48 @@ package client
 
 import (
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
-	"strings"
+	"os"
 )
 
+// Login signs the user in via the dashboard cookie session, then mints a
+// long-lived API key (with all six scopes) using that session. Only the
+// bearer token is retained for subsequent calls — the cookie is dropped.
+//
+// Re-running Login mints a NEW key each time. The previous key remains
+// active in the user's account until explicitly revoked from the dashboard.
+// The TUI uses a hostname-based key name so the user can spot it later.
 func (c *Client) Login(username, password string) error {
-	// GET the login page first to establish any cookies
-	getResp, err := c.HTTP.Get(c.url("/app/auth/login"))
-	if err != nil {
-		return fmt.Errorf("fetching login page: %w", err)
-	}
-	io.Copy(io.Discard, getResp.Body)
-	getResp.Body.Close()
-
-	data := url.Values{
-		"username": {username},
-		"password": {password},
-	}
-
-	req, err := http.NewRequest("POST", c.url("/app/auth/login"),
-		strings.NewReader(data.Encode()))
-	if err != nil {
-		return fmt.Errorf("creating login request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Origin", c.BaseURL)
-	req.Header.Set("Referer", c.url("/app/auth/login"))
-
-	// Use a client that captures the final URL after redirects
-	var finalURL string
-	client := &http.Client{
-		Jar:       c.HTTP.Jar,
-		Transport: c.HTTP.Transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			finalURL = req.URL.String()
-			if len(via) >= 10 {
-				return fmt.Errorf("too many redirects")
-			}
-			return nil
-		},
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("login request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-
-	// If we were redirected to the dashboard, login succeeded
-	if strings.Contains(finalURL, "/app/") && !strings.Contains(finalURL, "/auth/") {
-		return nil
-	}
-
-	// Also check if the final response is the dashboard (after following redirects)
-	if resp.StatusCode == http.StatusOK && !strings.Contains(resp.Request.URL.Path, "/auth/") {
-		return nil
-	}
-
-	// If we ended up back at login, credentials were wrong
-	if strings.Contains(finalURL, "/auth/login") || resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("invalid credentials")
-	}
-
-	return fmt.Errorf("login failed (status %d)", resp.StatusCode)
-}
-
-func (c *Client) Logout() error {
-	req, err := http.NewRequest("POST", c.url("/app/auth/logout"), nil)
+	cookie, err := c.loginCookieSession(username, password)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Origin", c.BaseURL)
-	req.Header.Set("Referer", c.BaseURL+"/app/")
 
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return fmt.Errorf("logout request failed: %w", err)
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "tui"
 	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
+	keyName := "tinyx-cli-tui (" + host + ")"
+
+	scopes := []string{
+		"links:read", "links:write",
+		"files:read", "files:write",
+		"webhooks:read", "webhooks:write",
+	}
+	token, err := c.mintAPIKeyWithCookie(cookie, keyName, scopes)
+	if err != nil {
+		// Surface the API's typed error so the TUI can render it.
+		return fmt.Errorf("login succeeded but key mint failed: %w", err)
+	}
+	c.token = token
 	return nil
 }
+
+// Logout drops the local bearer token. Note: the API key still exists
+// server-side and must be revoked separately from the dashboard. We don't
+// auto-revoke because Bearer tokens cannot revoke their own keys (by design
+// — a leaked key shouldn't be able to clean up after itself).
+func (c *Client) Logout() error {
+	c.token = ""
+	return nil
+}
+

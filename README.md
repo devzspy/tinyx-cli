@@ -6,9 +6,11 @@ Built with [Go](https://go.dev) and [Bubble Tea](https://github.com/charmbracele
 
 ---
 
-## Disclaimer
+## How it works
 
-This is an **unofficial, community-built** tool. It is **not endorsed by, sponsored by, or affiliated with tinyx.co** in any way. It works by scraping the tinyx.co web interface and submitting the same forms a browser would. Because there is no public API, changes to the tinyx.co website may break this tool without notice. Use at your own risk.
+This tool uses the public **TinyX REST API v1** (documented at [`/api/v1/docs`](https://tinyx.co/api/v1/docs)) for all operations. Auth is two-phase: `Login` posts your credentials to `/app/auth/login` (cookie session), then immediately mints a long-lived bearer key via `POST /api/v1/account/keys`. The cookie is dropped — only the bearer token is persisted. Subsequent calls use `Authorization: Bearer txng_live_…` against `/api/v1/*`.
+
+Because the protocol is a versioned JSON API instead of HTML scraping, the tool is stable across dashboard UI changes. Errors come back as RFC 9457 Problem Details and are surfaced verbatim to the TUI.
 
 ---
 
@@ -16,10 +18,12 @@ This is an **unofficial, community-built** tool. It is **not endorsed by, sponso
 
 - **Three-pane layout** — sidebar (categories) · item list · detail pane
 - **Five categories** — Files, File Links, URL Redirects, Upload Links, Questionnaires
-- **Session persistence** — login once; session cookie is cached locally
+- **Session persistence** — login once; bearer token cached locally (mode `0600`)
 - **Create new links** — interactive form for all four link types
+- **Upload + download files** — `U` to upload (single-PUT or multipart), `d` to download via presigned URL
 - **Copy share URL** — one key to copy `https://tinyx.co/x/<code>` to the clipboard
 - **Type-aware details** — URL redirects show "Redirects To"; File links show the filename; etc.
+- **Problem Details errors** — server errors surface verbatim with their type/title/detail
 
 ---
 
@@ -34,7 +38,9 @@ This is an **unofficial, community-built** tool. It is **not endorsed by, sponso
 | `r`           | Refresh the current category     |
 | `C`           | Copy the selected link's URL     |
 | `N`           | New link (opens creation dialog) |
-| `Esc`         | Cancel the create dialog         |
+| `U`           | Upload a file (Files category)   |
+| `d`           | Download selected file (Files category) |
+| `Esc`         | Cancel the create / prompt dialog |
 | `q` / `Ctrl+C`| Quit                             |
 
 ---
@@ -210,7 +216,8 @@ Example contents:
 base_url = "https://tinyx.co"
 
 [session]
-cookie = "eyJhbGciOi..."   # your session_token JWT
+cookie = "txng_live_..."   # actually a Bearer API key. The field name is `cookie`
+                           # for backwards-compat with older config files.
 ```
 
 You normally don't need to edit this by hand — logging in through the TUI will populate it for you. To force a fresh login, delete the `[session]` block.
@@ -225,27 +232,28 @@ You normally don't need to edit this by hand — logging in through the TUI will
 tinyx-cli/
 ├── main.go
 ├── internal/
-│   ├── client/       # HTTP client + auth + endpoints
+│   ├── client/       # HTTP client + auth + API wrappers (api/v1/*)
 │   ├── config/       # TOML config load/save
 │   ├── model/        # Domain types (File, Link, Analytics)
-│   ├── scraper/      # HTML parsers (goquery)
 │   └── tui/          # Bubble Tea models & views
 └── go.mod
 ```
 
 ### Running tests
 
-The live integration tests talk to the real tinyx.co servers and require credentials:
+The integration test exercises every client method against a deployed TinyX instance. It's gated on env vars so it's a no-op without them:
 
 ```bash
-TINYX_USER="you@example.com" TINYX_PASS="hunter2" go test ./...
+TINYX_HOST=https://tinyx.co \
+TINYX_TOKEN=txng_live_…  \
+go test -run TestSmoke -v ./internal/client/
 ```
 
-To run the test that **actually creates a link** on your account, also set `TINYX_CREATE=1`.
+It walks `IsAuthenticated`, `ListLinks`, `ListFiles`, `CreateLink (URL)`, `GetLink`, `GetAnalytics`, file `UploadFile` + `DownloadFile` byte-perfect roundtrip, and a 404 negative-path that surfaces as a `ProblemDetails` error.
 
 ### Contributing
 
-Issues and pull requests are welcome. Please keep in mind that this project has no affiliation with tinyx.co, so feature requests should be scoped to what the public web interface already supports.
+Issues and pull requests are welcome. Feature requests should be scoped to what the [public TinyX REST API](https://tinyx.co/api/v1/docs) currently exposes — if a feature isn't on the API yet, please open an issue describing the use case and we can discuss adding the endpoint.
 
 ---
 
@@ -258,5 +266,4 @@ MIT — see `LICENSE` if present, otherwise assume MIT terms.
 ## Acknowledgments
 
 - [Charm](https://charm.sh) for [Bubble Tea](https://github.com/charmbracelet/bubbletea), [Bubbles](https://github.com/charmbracelet/bubbles), and [Lip Gloss](https://github.com/charmbracelet/lipgloss).
-- [goquery](https://github.com/PuerkitoBio/goquery) for making HTML scraping pleasant.
 - [atotto/clipboard](https://github.com/atotto/clipboard) for cross-platform clipboard access.

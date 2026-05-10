@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
+
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
@@ -33,9 +36,11 @@ type AppModel struct {
 	cachedLinks []model.Link
 
 	// State
-	ready    bool
-	creating bool
-	create   CreateModel
+	ready     bool
+	creating  bool
+	create    CreateModel
+	prompting bool
+	prompt    PromptModel
 }
 
 func NewAppModel(c *client.Client) AppModel {
@@ -61,6 +66,47 @@ func (m AppModel) Init() tea.Cmd {
 
 func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
+
+	// Single-line prompt overlay (upload / download). Routed first so its
+	// Esc handler fires before the create dialog's, and so Tab/Enter keys
+	// don't fall through to global handlers.
+	if m.prompting {
+		switch msg := msg.(type) {
+		case tea.WindowSizeMsg:
+			m.width = msg.Width
+			m.height = msg.Height
+			m.updatePaneSizes()
+			m.prompt.SetSize(m.width, m.height)
+			return m, nil
+		case tea.KeyMsg:
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
+		case PromptCancelledMsg:
+			m.prompting = false
+			m.statusBar.Clear()
+			return m, nil
+		case PromptSubmitMsg:
+			m.prompting = false
+			value := stripTilde(msg.Value)
+			if value == "" {
+				m.statusBar.SetError("path required")
+				return m, nil
+			}
+			switch msg.Kind {
+			case PromptUpload:
+				m.statusBar.SetMessage("Uploading " + filepath.Base(value) + "…")
+				return m, uploadFile(m.client, value)
+			case PromptDownload:
+				m.statusBar.SetMessage("Downloading to " + value + "…")
+				return m, downloadFile(m.client, msg.Context, value)
+			}
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.prompt, cmd = m.prompt.Update(msg)
+		return m, cmd
+	}
 
 	// If in create dialog mode, route messages there
 	if m.creating {
@@ -122,6 +168,49 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.creating = true
 			m.create = NewCreateModel(m.client)
 			m.create.SetSize(m.width, m.height)
+			return m, nil
+
+		case key.Matches(msg, keys.Upload):
+			// Upload only makes sense from the Files category.
+			if m.sidebar.SelectedCategory() != "Files" {
+				m.statusBar.SetError("Switch to the Files category to upload")
+				return m, nil
+			}
+			m.prompting = true
+			m.prompt = NewPrompt(
+				PromptUpload,
+				"Upload a file",
+				"enter to upload · esc to cancel",
+				"/path/to/file",
+				"",
+				"",
+			)
+			m.prompt.SetSize(m.width, m.height)
+			return m, nil
+
+		case key.Matches(msg, keys.Download):
+			if m.sidebar.SelectedCategory() != "Files" {
+				m.statusBar.SetError("Switch to the Files category to download")
+				return m, nil
+			}
+			item := m.itemList.SelectedItem()
+			if item == nil {
+				m.statusBar.SetError("No file selected")
+				return m, nil
+			}
+			// Pre-fill with $HOME/Downloads/<filename> if it exists, else cwd.
+			defaultDir := defaultDownloadDir()
+			seed := filepath.Join(defaultDir, item.title)
+			m.prompting = true
+			m.prompt = NewPrompt(
+				PromptDownload,
+				"Download "+item.title,
+				"enter to save · esc to cancel",
+				"~/Downloads/file.ext",
+				seed,
+				item.uuid,
+			)
+			m.prompt.SetSize(m.width, m.height)
 			return m, nil
 
 		case key.Matches(msg, keys.Refresh):
@@ -227,6 +316,22 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case SessionExpiredMsg:
 		m.statusBar.SetError("Session expired. Please restart and log in again.")
 		return m, nil
+
+	case FileUploadedMsg:
+		if msg.Err != nil {
+			m.statusBar.SetError("Upload failed: " + msg.Err.Error())
+			return m, nil
+		}
+		m.statusBar.SetMessage("✓ Uploaded " + msg.File.Name + " — refreshing")
+		return m, fetchFiles(m.client)
+
+	case FileDownloadedMsg:
+		if msg.Err != nil {
+			m.statusBar.SetError("Download failed: " + msg.Err.Error())
+			return m, nil
+		}
+		m.statusBar.SetMessage("✓ Saved to " + msg.Path)
+		return m, nil
 	}
 
 	// Route messages to focused pane
@@ -286,6 +391,11 @@ func (m AppModel) View() string {
 		return "Loading..."
 	}
 
+	// Show prompt overlay (upload/download path input)
+	if m.prompting {
+		return m.prompt.View()
+	}
+
 	// Show create dialog as overlay
 	if m.creating {
 		return m.create.View()
@@ -322,6 +432,40 @@ func (m *AppModel) updateFocus() {
 	m.sidebar.focused = m.focusedPane == paneSidebar
 	m.itemList.focused = m.focusedPane == paneItemList
 	m.detail.focused = m.focusedPane == paneDetail
+}
+
+// stripTilde expands a leading ~ to the user's home directory. The home
+// resolver lives in os.UserHomeDir; we don't pull in a path package for one
+// substring case.
+func stripTilde(s string) string {
+	if len(s) == 0 || s[0] != '~' {
+		return s
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return s
+	}
+	if s == "~" {
+		return home
+	}
+	if len(s) > 1 && (s[1] == '/' || s[1] == '\\') {
+		return filepath.Join(home, s[2:])
+	}
+	return s
+}
+
+// defaultDownloadDir returns ~/Downloads if it exists, falling back to cwd.
+// Used to seed the download prompt with a sensible default save path.
+func defaultDownloadDir() string {
+	home, err := os.UserHomeDir()
+	if err == nil {
+		dl := filepath.Join(home, "Downloads")
+		if st, err := os.Stat(dl); err == nil && st.IsDir() {
+			return dl
+		}
+	}
+	cwd, _ := os.Getwd()
+	return cwd
 }
 
 func (m *AppModel) filterLinks(category string) []model.Link {

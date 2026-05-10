@@ -2,165 +2,228 @@ package client
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"strings"
+	"strconv"
+	"time"
 
 	"github.com/devzspy/tinyx-cli/internal/model"
-	"github.com/devzspy/tinyx-cli/internal/scraper"
 )
 
-// CreateLinkParams holds the fields for creating a new link.
+// CreateLinkParams holds the fields for creating a new link. Field set is
+// preserved verbatim from the upstream so the create.go TUI is unmodified.
 type CreateLinkParams struct {
-	Type          model.LinkType
-	Code          string // custom_code — custom short code (optional)
-	FileID        string // file_id — file UUID for file links
-	RedirectURL   string // redirect_url — URL for url redirects
-	Questionnaire string // questionnaire_markdown — markdown content for questionnaires
-	Encrypted     bool   // require_encryption — upload links
-	Password      string // password — optional password
-	Notes         string // notes — internal notes
-	Message       string // message — message shown to visitor
-	ExpiresAt     string // expires_at — expiry datetime (YYYY-MM-DDTHH:MM)
-	MaxCount      string // max_downloads / max_uploads / max_responses depending on type
+	Type           model.LinkType
+	Code           string // custom_code — custom short code (optional)
+	FileID         string // file_id — file UUID for file links
+	RedirectURL    string // redirect_url — URL for url redirects
+	Questionnaire  string // questionnaire_markdown — markdown content for questionnaires
+	Encrypted      bool   // require_encryption — upload links
+	Password       string // password — optional password
+	Notes          string // notes — internal notes
+	Message        string // message — message shown to visitor
+	ExpiresAt      string // expires_at — expiry datetime (YYYY-MM-DDTHH:MM)
+	MaxCount       string // max_downloads / max_uploads / max_responses depending on type
 	WebhookEnabled bool   // webhook_enabled — notify on activity
 }
 
+type apiLink struct {
+	ID              string  `json:"id"`
+	Code            string  `json:"code"`
+	Target          *string `json:"target"`
+	FileID          *string `json:"fileId"`
+	IsEncrypted     bool    `json:"isEncrypted"`
+	EncryptionSalt  *string `json:"encryptionSalt"`
+	IsUploadLink    bool    `json:"isUploadLink"`
+	IsQuestionnaire bool    `json:"isQuestionnaire"`
+	DisplayMode     string  `json:"displayMode"`
+	Password        bool    `json:"password"`
+	ExpiresAt       *string `json:"expiresAt"`
+	MaxDownloads    *int    `json:"maxDownloads"`
+	AccessCount     int     `json:"accessCount"`
+	DownloadCount   int     `json:"downloadCount"`
+	Notes           *string `json:"notes"`
+	CreatedAt       string  `json:"createdAt"`
+	UpdatedAt       string  `json:"updatedAt"`
+}
+
+type apiLinkList struct {
+	Data       []apiLink `json:"data"`
+	Pagination struct {
+		Cursor  *string `json:"cursor"`
+		HasMore bool    `json:"hasMore"`
+		Limit   int     `json:"limit"`
+	} `json:"pagination"`
+}
+
+func apiLinkToModel(l apiLink) model.Link {
+	target := ""
+	if l.Target != nil {
+		target = *l.Target
+	}
+	notes := ""
+	if l.Notes != nil {
+		notes = *l.Notes
+	}
+
+	// Derive LinkType from the API's flags.
+	t := model.LinkTypeURL
+	switch {
+	case l.IsQuestionnaire:
+		t = model.LinkTypeQuestionnaire
+	case l.IsUploadLink:
+		t = model.LinkTypeUpload
+	case l.FileID != nil:
+		t = model.LinkTypeFile
+		// For file links the upstream displays the file name; we don't have
+		// it on the link row directly, so leave Target empty here. The TUI
+		// only shows it in the list — detail view fetches the file
+		// separately when needed.
+		target = ""
+	}
+
+	createdAt := parseAPITime(l.CreatedAt)
+	var createdAtPtr *time.Time
+	if !createdAt.IsZero() {
+		createdAtPtr = &createdAt
+	}
+	var expires *time.Time
+	if l.ExpiresAt != nil {
+		t := parseAPITime(*l.ExpiresAt)
+		if !t.IsZero() {
+			expires = &t
+		}
+	}
+
+	return model.Link{
+		UUID:              l.ID,
+		Code:              l.Code,
+		Type:              t,
+		Active:            true, // API doesn't expose is_active today; default true
+		Target:            target,
+		Downloads:         l.DownloadCount,
+		Expiry:            expires,
+		PasswordProtected: l.Password,
+		Notes:             notes,
+		Message:           "",
+		MaxDownloads:      l.MaxDownloads,
+		NotifyOnActivity:  false, // API doesn't expose webhook_enabled on the link row today
+		CreatedAt:         createdAtPtr,
+	}
+}
+
+// ListLinks returns the calling user's links. Cursor-paginated under the hood.
 func (c *Client) ListLinks() ([]model.Link, error) {
-	resp, err := c.HTTP.Get(c.url("/app/links"))
-	if err != nil {
-		return nil, fmt.Errorf("fetching links: %w", err)
+	var all []apiLink
+	cursor := ""
+	for {
+		path := "/api/v1/links?limit=100"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var page apiLinkList
+		if err := c.doJSON(http.MethodGet, path, nil, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Data...)
+		if !page.Pagination.HasMore || page.Pagination.Cursor == nil {
+			break
+		}
+		cursor = *page.Pagination.Cursor
+		if len(all) > 5000 {
+			break // safety bound
+		}
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("unexpected status %d fetching links", resp.StatusCode)
+	out := make([]model.Link, 0, len(all))
+	for _, l := range all {
+		out = append(out, apiLinkToModel(l))
 	}
-
-	return scraper.ParseLinkList(resp.Body)
+	return out, nil
 }
 
 func (c *Client) GetLink(uuid string) (*model.Link, error) {
-	resp, err := c.HTTP.Get(c.url("/app/links/" + uuid + "/edit"))
-	if err != nil {
-		return nil, fmt.Errorf("fetching link detail: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("unexpected status %d fetching link detail", resp.StatusCode)
-	}
-
-	l, err := scraper.ParseLinkDetail(resp.Body)
-	if err != nil {
+	var l apiLink
+	if err := c.doJSON(http.MethodGet, "/api/v1/links/"+url.PathEscape(uuid), nil, &l); err != nil {
 		return nil, err
 	}
-	if l.UUID == "" {
-		l.UUID = uuid
-	}
-	return l, nil
+	m := apiLinkToModel(l)
+	return &m, nil
 }
 
+// CreateLink translates the upstream form-style params into the API's typed
+// JSON request. Some link types upstream supported aren't yet exposed via
+// /api/v1; we surface a clear error so the TUI can show it.
 func (c *Client) CreateLink(params CreateLinkParams) error {
-	// GET the create page first to establish any CSRF/session state
-	getResp, err := c.HTTP.Get(c.url("/app/links/create"))
-	if err != nil {
-		return fmt.Errorf("fetching create page: %w", err)
-	}
-	io.Copy(io.Discard, getResp.Body)
-	getResp.Body.Close()
+	body := map[string]interface{}{}
 
-	// Map link type to form value (matches hidden input "link_type")
-	linkTypeStr := "url"
 	switch params.Type {
-	case model.LinkTypeFile:
-		linkTypeStr = "file"
 	case model.LinkTypeURL:
-		linkTypeStr = "url"
-	case model.LinkTypeUpload:
-		linkTypeStr = "upload"
-	case model.LinkTypeQuestionnaire:
-		linkTypeStr = "questionnaire"
-	}
-
-	data := url.Values{
-		"link_type": {linkTypeStr},
-	}
-
-	// Type-specific fields
-	switch params.Type {
+		if params.RedirectURL == "" {
+			return fmt.Errorf("redirect URL required")
+		}
+		body["target"] = params.RedirectURL
 	case model.LinkTypeFile:
-		if params.FileID != "" {
-			data.Set("file_id", params.FileID)
+		if params.FileID == "" {
+			return fmt.Errorf("file ID required")
 		}
-	case model.LinkTypeURL:
-		if params.RedirectURL != "" {
-			data.Set("redirect_url", params.RedirectURL)
-		}
+		body["fileId"] = params.FileID
 	case model.LinkTypeUpload:
+		body["isUploadLink"] = true
 		if params.Encrypted {
-			data.Set("require_encryption", "1")
+			body["requireEncryption"] = true
 		}
 	case model.LinkTypeQuestionnaire:
-		if params.Questionnaire != "" {
-			data.Set("questionnaire_markdown", params.Questionnaire)
+		if params.Questionnaire == "" {
+			return fmt.Errorf("questionnaire markdown required")
 		}
+		body["isQuestionnaire"] = true
+		body["questionnaireMarkdown"] = params.Questionnaire
+	default:
+		return fmt.Errorf("unknown link type")
 	}
 
-	// Common fields
 	if params.Code != "" {
-		data.Set("custom_code", params.Code)
+		body["code"] = params.Code
 	}
 	if params.Password != "" {
-		data.Set("password", params.Password)
+		body["password"] = params.Password
 	}
 	if params.Notes != "" {
-		data.Set("notes", params.Notes)
+		body["notes"] = params.Notes
 	}
 	if params.Message != "" {
-		data.Set("message", params.Message)
+		body["message"] = params.Message
 	}
 	if params.ExpiresAt != "" {
-		data.Set("expires_at", params.ExpiresAt)
+		// Upstream form sends "YYYY-MM-DDTHH:MM"; the API expects RFC 3339.
+		// Append :00Z if there's no second/zone suffix already.
+		v := params.ExpiresAt
+		if len(v) == 16 { // YYYY-MM-DDTHH:MM
+			v += ":00Z"
+		}
+		body["expiresAt"] = v
 	}
-
-	// Max count — field name depends on type
 	if params.MaxCount != "" {
-		switch params.Type {
-		case model.LinkTypeFile:
-			data.Set("max_downloads", params.MaxCount)
-		case model.LinkTypeUpload:
-			data.Set("max_uploads", params.MaxCount)
-		case model.LinkTypeQuestionnaire:
-			data.Set("max_responses", params.MaxCount)
+		if n, err := strconv.Atoi(params.MaxCount); err == nil && n > 0 {
+			switch params.Type {
+			case model.LinkTypeFile:
+				body["maxDownloads"] = n
+			case model.LinkTypeUpload:
+				body["maxUploads"] = n
+			case model.LinkTypeQuestionnaire:
+				body["maxResponses"] = n
+			}
 		}
 	}
-
 	if params.WebhookEnabled {
-		data.Set("webhook_enabled", "1")
+		body["webhookEnabled"] = true
 	}
+	// `Encrypted` for non-upload-link types still drops here: the v1 API
+	// requires an explicit `encryptionSalt` (32 random bytes hex-encoded)
+	// the upstream form doesn't capture. Encrypted links are still
+	// dashboard-only for now; that lands when the TUI grows a
+	// password-prompt + salt-generator dialog.
 
-	req, err := http.NewRequest("POST", c.url("/app/links/create"),
-		strings.NewReader(data.Encode()))
-	if err != nil {
-		return fmt.Errorf("creating request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Origin", c.BaseURL)
-	req.Header.Set("Referer", c.url("/app/links/create"))
-
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return fmt.Errorf("create link request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-
-	// A successful create typically redirects to the links page
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusSeeOther {
-		return nil
-	}
-
-	return fmt.Errorf("create link failed (status %d)", resp.StatusCode)
+	var out struct{}
+	return c.doJSON(http.MethodPost, "/api/v1/links", body, &out)
 }
