@@ -72,3 +72,15 @@ type LinkCreatedMsg struct {
 
 // CreateCancelledMsg is sent when the user cancels the create dialog.
 type CreateCancelledMsg struct{}
+
+// FileUploadedMsg is sent after an upload completes (or fails).
+type FileUploadedMsg struct {
+	File *model.File
+	Err  error
+}
+
+// FileDownloadedMsg is sent after a download completes (or fails).
+type FileDownloadedMsg struct {
+	Path string
+	Err  error
+}

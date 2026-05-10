@@ -39,3 +39,19 @@ func fetchAnalytics(c *client.Client, uuid string) tea.Cmd {
 		return AnalyticsMsg{Analytics: analytics, Err: err}
 	}
 }
+
+// uploadFile drives the presigned-PUT handshake. Returns FileUploadedMsg.
+func uploadFile(c *client.Client, localPath string) tea.Cmd {
+	return func() tea.Msg {
+		f, err := c.UploadFile(localPath)
+		return FileUploadedMsg{File: f, Err: err}
+	}
+}
+
+// downloadFile saves a file's bytes to destPath. Returns FileDownloadedMsg.
+func downloadFile(c *client.Client, uuid, destPath string) tea.Cmd {
+	return func() tea.Msg {
+		err := c.DownloadFile(uuid, destPath)
+		return FileDownloadedMsg{Path: destPath, Err: err}
+	}
+}

@@ -13,6 +13,8 @@ type keyMap struct {
 	Refresh  key.Binding
 	Copy     key.Binding
 	New      key.Binding
+	Upload   key.Binding
+	Download key.Binding
 	Quit     key.Binding
 	Help     key.Binding
 }
@@ -57,6 +59,14 @@ var keys = keyMap{
 	New: key.NewBinding(
 		key.WithKeys("N"),
 		key.WithHelp("N", "new link"),
+	),
+	Upload: key.NewBinding(
+		key.WithKeys("U"),
+		key.WithHelp("U", "upload file"),
+	),
+	Download: key.NewBinding(
+		key.WithKeys("d"),
+		key.WithHelp("d", "download file"),
 	),
 	Quit: key.NewBinding(
 		key.WithKeys("q", "ctrl+c"),
